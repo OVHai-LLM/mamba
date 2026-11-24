@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 from mamba_ssm.ops.cuda.mamba3.sm100.common import N, NQ, P, R, build, chunk_layout, config_ok
+from mamba_ssm.ops.cuda.mamba3.sm100.q16 import _q16_half
 
 LS = 256  # tokens per chunk of the tcgen05 kernels
 G32 = 32  # tokens per sub-block (the token-mask cumsums are 32-token group sums)
@@ -119,7 +120,66 @@ def _state_pass_kernel(SLOC, DTOT, ASUM, AIN, SEQ_C0, SEQ_NC, SINT, H,
         th = _wrap(th + tl.load(ASUM + (c * H + h) * NQ + nq))
 
 
-def prep(adt, dt, trap, angles, NC, meta, S, H):
+@triton.jit
+def _state_pass_q16_kernel(SLOC, DTOT, ASUM, AIN, SEQ_C0, SEQ_NC, SINT, CODES, SCALES, PRE, H,
+                           N: tl.constexpr, P: tl.constexpr, NQ: tl.constexpr, PB: tl.constexpr,
+                           SAVE_PRE: tl.constexpr):
+    """_state_pass_kernel with the carried state Q16-encoded at every chunk entrance (q16.py): CODES / SCALES get the
+    Q16 state entering chunk c, SINT[c] its decoded value, which is also what the recurrence carries on.
+    SAVE_PRE (tests): PRE[c] = the state before quantization."""
+    h = tl.program_id(0)
+    s = tl.program_id(1)
+    p0 = tl.program_id(2) * PB
+    c0 = tl.load(SEQ_C0 + s)
+    nc = tl.load(SEQ_NC + s)
+    nq = tl.arange(0, NQ)
+    p = p0 + tl.arange(0, PB)
+    st0 = tl.zeros([NQ, PB], dtype=tl.float32)
+    st1 = tl.zeros([NQ, PB], dtype=tl.float32)
+    st2 = tl.zeros([NQ, PB], dtype=tl.float32)
+    st3 = tl.zeros([NQ, PB], dtype=tl.float32)
+    th = tl.zeros([NQ], dtype=tl.float32)
+    for j in tl.range(0, nc, num_stages=4):
+        c = c0 + j
+        cb = (c * H + h).to(tl.int64)
+        ob = SINT + cb * N * P
+        if SAVE_PRE:
+            pb = PRE + cb * N * P
+            tl.store(pb + p[None, :] * N + nq[:, None], st0)
+            tl.store(pb + p[None, :] * N + NQ + nq[:, None], st1)
+            tl.store(pb + p[None, :] * N + 2 * NQ + nq[:, None], st2)
+            tl.store(pb + p[None, :] * N + 3 * NQ + nq[:, None], st3)
+        st0, st1, u0, u1, sc0 = _q16_half(st0, st1, PB)
+        st2, st3, u2, u3, sc1 = _q16_half(st2, st3, PB)
+        qb = CODES + cb * N * P
+        tl.store(qb + p[None, :] * N + nq[:, None], u0)
+        tl.store(qb + p[None, :] * N + NQ + nq[:, None], u1)
+        tl.store(qb + p[None, :] * N + 2 * NQ + nq[:, None], u2)
+        tl.store(qb + p[None, :] * N + 3 * NQ + nq[:, None], u3)
+        tl.store(SCALES + (cb * P + p) * 2, sc0)
+        tl.store(SCALES + (cb * P + p) * 2 + 1, sc1)
+        tl.store(ob + p[None, :] * N + nq[:, None], st0)
+        tl.store(ob + p[None, :] * N + NQ + nq[:, None], st1)
+        tl.store(ob + p[None, :] * N + 2 * NQ + nq[:, None], st2)
+        tl.store(ob + p[None, :] * N + 3 * NQ + nq[:, None], st3)
+        lb = SLOC + cb * N * P
+        l0 = tl.load(lb + nq[:, None] * P + p[None, :])
+        l1 = tl.load(lb + (NQ + nq[:, None]) * P + p[None, :])
+        l2 = tl.load(lb + (2 * NQ + nq[:, None]) * P + p[None, :])
+        l3 = tl.load(lb + (3 * NQ + nq[:, None]) * P + p[None, :])
+        if p0 == 0:
+            tl.store(AIN + (c * H + h) * NQ + nq, th)
+        cr = tl.cos(th)[:, None]
+        sr = tl.sin(th)[:, None]
+        dec = tl.exp(tl.load(DTOT + c * H + h))
+        st0 = dec * st0 + (cr * l0 - sr * l2)
+        st2 = dec * st2 + (sr * l0 + cr * l2)
+        st1 = dec * st1 + l1
+        st3 = dec * st3 + l3
+        th = _wrap(th + tl.load(ASUM + (c * H + h) * NQ + nq))
+
+
+def prep(adt, dt, trap, angles, NC, meta, S, H, ls=LS):
     """The per-chunk prep tensors (see the module docstring); ``angles`` are the raw angles [.., S, H, NQ] (unit
     stride over NQ; any token / head strides, e.g. 0 for angles broadcast over the heads)."""
     assert angles.stride(-1) == 1 and angles.shape[-3:] == (S, H, NQ)
@@ -130,12 +190,13 @@ def prep(adt, dt, trap, angles, NC, meta, S, H):
              thl=torch.empty(S, H, NQ, **f32), asum=torch.empty(NC, H, NQ, **f32), ain=torch.empty(NC, H, NQ, **f32))
     _prep_kernel[(NC, H)](adt, dt, trap, angles, meta["start"], meta["len"], meta["send"],
                           x["dacs"], x["ts"], x["gam"], x["dtot"], x["dcs32"], x["dcsr32"], x["thl"], x["asum"], S, H,
-                          angles.stride(-3), angles.stride(-2), LS=LS, G=G32, NQ=NQ, num_warps=2)
+                          angles.stride(-3), angles.stride(-2), LS=ls, G=G32, NQ=NQ, num_warps=2)
     return x
 
 
-def entering_states(ext, k, v, k_bias, mimo_v, x, NC, meta, S, H):
-    """SinT [NC, H, P, N] fp32: the state entering every chunk."""
+def entering_states(ext, k, v, k_bias, mimo_v, x, NC, meta, S, H, q16=False, save_pre=False):
+    """SinT [NC, H, P, N] fp32: the state entering every chunk. With ``q16``: (SinT, codes, scales[, pre]), the
+    carried state Q16-quantized at every chunk entrance (SinT = decoded codes; pre: the states before quantization)."""
     dev = v.device
     sloc = torch.empty(NC, H, N, P, device=dev, dtype=torch.float32)
     ext.chunk_state(k.view(S, R, N), v.view(S, H, P), k_bias, mimo_v, x["thl"], x["dacs"], x["ts"], x["dtot"],
@@ -152,6 +213,14 @@ def entering_states(ext, k, v, k_bias, mimo_v, x, NC, meta, S, H):
         nw = {4: 1, 8: 2}.get(PB, 4)
     else:
         PB, nw = 16, 2
+    if q16:
+        codes = torch.empty(NC, H, P, N, device=dev, dtype=torch.int16)
+        scales = torch.empty(NC, H, P, 2, device=dev, dtype=torch.float32)
+        pre = torch.empty_like(sint) if save_pre else sint
+        _state_pass_q16_kernel[(H, meta["NS"], P // PB)](sloc, x["dtot"], x["asum"], x["ain"], meta["seq_c0"],
+                                                         meta["seq_nc"], sint, codes, scales, pre, H,
+                                                         N=N, P=P, NQ=NQ, PB=PB, SAVE_PRE=save_pre, num_warps=nw)
+        return (sint, codes, scales, pre) if save_pre else (sint, codes, scales)
     _state_pass_kernel[(H, meta["NS"], P // PB)](sloc, x["dtot"], x["asum"], x["ain"], meta["seq_c0"], meta["seq_nc"],
                                                 sint, H,
                                                 N=N, P=P, NQ=NQ, PB=PB, num_warps=nw)
@@ -365,45 +434,59 @@ def _fwd_seg(ext, q, k, v, z, q_bias, k_bias, mimo_v, mimo_o, mimo_z, D, x, NC, 
     return dict(seg=host, st=seed)
 
 
-def fwd(q, k, v, q_bias, k_bias, mimo_v, mimo_o, z, D, mimo_z, angles, adt, dt, trap, cu_list):
+def fwd(q, k, v, q_bias, k_bias, mimo_v, mimo_o, z, D, mimo_z, angles, adt, dt, trap, cu_list, q16_ls=0):
     """(out [1, S, H, P], thl [S, H, NQ], ain [NC, H, NQ]) of the reduceO + Z-gated forward (no states returned),
     from the raw angles [1, S, H, NQ]. thl / ain (the phases relative to each 256-token chunk and the chunk's
-    entering phase) replace the sequence-long angle cumsum in the backward."""
+    entering phase) replace the sequence-long angle cumsum in the backward.
+    q16_ls > 0 (Q16 state simulation, q16.py): chunks of q16_ls tokens, the carried state Q16-quantized at every
+    chunk entrance; returns (out, thl, ain, (codes, scales)), the Q16 chunk states for the backward."""
     ext = build("mamba3_scan_tc", "scan_tc.cu")
     _LAST_SEED.clear()
     S, H = v.shape[1], v.shape[2]
-    NC, meta = chunk_layout(cu_list, LS, v.device)
+    ls = q16_ls or LS
+    NC, meta = chunk_layout(cu_list, ls, v.device)
     out = torch.empty_like(v)
     if NC == 0:
-        return out, torch.zeros(S, H, NQ, device=v.device), torch.zeros(1, H, NQ, device=v.device)
+        res = (out, torch.zeros(S, H, NQ, device=v.device), torch.zeros(1, H, NQ, device=v.device))
+        if q16_ls:
+            res += ((torch.empty(0, H, P, N, device=v.device, dtype=torch.int16),
+                     torch.empty(0, H, P, 2, device=v.device)),)
+        return res
     adt, dt = adt.reshape(H, S).float().contiguous(), dt.reshape(H, S).float().contiguous()
     trap = trap.reshape(H, S).contiguous()
     f32 = lambda t: t.float().contiguous()  # noqa: E731
     q_bias, k_bias, mimo_v, mimo_o, mimo_z, D = map(f32, (q_bias, k_bias, mimo_v, mimo_o, mimo_z, D))
     if angles.dtype != torch.float32 or angles.stride(-1) != 1:
         angles = angles.float().contiguous()
-    if _PREP_CUDA and H % 4 == 0 and angles.stride(-2) == 0 and trap.dtype == torch.bfloat16:
-        # CUDA prep (angles broadcast over the heads): the same tensors as the Triton prep, phases not wrapped
-        f32_ = dict(device=v.device, dtype=torch.float32)
-        x = dict(dacs=torch.empty(H, S, **f32_), ts=torch.empty(H, S, **f32_), gam=torch.empty(H, S, **f32_),
-                 dtot=torch.empty(NC, H, **f32_), dcs32=torch.empty(H, S, **f32_), dcsr32=torch.empty(H, S, **f32_),
-                 thl=torch.empty(S, H, NQ, **f32_), asum=torch.empty(NC, H, NQ, **f32_),
-                 ain=torch.empty(NC, H, NQ, **f32_))
-        ang2 = angles.reshape(-1, angles.shape[-2], NQ)[:, 0]  # [S, NQ] view of the broadcast angles
-        ext.ssd_prep(ang2.contiguous(), dt, adt, trap, meta["start"], meta["len"], meta["send"], x["dacs"], x["ts"],
-                     x["gam"], x["thl"], x["dtot"], x["asum"], x["dcs32"], x["dcsr32"], NC)
+    if q16_ls:
+        # Q16 state simulation: the chunk-per-item path, the carried state quantized at every q16_ls-token chunk
+        x = prep(adt, dt, trap, angles, NC, meta, S, H, ls=ls)
+        sint, codes, scales = entering_states(ext, k, v, k_bias, mimo_v, x, NC, meta, S, H, q16=True)
     else:
-        x = prep(adt, dt, trap, angles, NC, meta, S, H)
-    if _FWD_SEG != "0":
-        seed = _fwd_seg(ext, q, k, v, z, q_bias, k_bias, mimo_v, mimo_o, mimo_z, D, x, NC, meta, cu_list, S, H, out)
-        _LAST_SEED.clear()
-        _LAST_SEED.update(seed)
-        return out, x["thl"], x["ain"]
-    sint = entering_states(ext, k, v, k_bias, mimo_v, x, NC, meta, S, H)
+        if _PREP_CUDA and H % 4 == 0 and angles.stride(-2) == 0 and trap.dtype == torch.bfloat16:
+            # CUDA prep (angles broadcast over the heads): the same tensors as the Triton prep, phases not wrapped
+            f32_ = dict(device=v.device, dtype=torch.float32)
+            x = dict(dacs=torch.empty(H, S, **f32_), ts=torch.empty(H, S, **f32_), gam=torch.empty(H, S, **f32_),
+                     dtot=torch.empty(NC, H, **f32_), dcs32=torch.empty(H, S, **f32_),
+                     dcsr32=torch.empty(H, S, **f32_), thl=torch.empty(S, H, NQ, **f32_),
+                     asum=torch.empty(NC, H, NQ, **f32_), ain=torch.empty(NC, H, NQ, **f32_))
+            ang2 = angles.reshape(-1, angles.shape[-2], NQ)[:, 0]  # [S, NQ] view of the broadcast angles
+            ext.ssd_prep(ang2.contiguous(), dt, adt, trap, meta["start"], meta["len"], meta["send"], x["dacs"],
+                         x["ts"], x["gam"], x["thl"], x["dtot"], x["asum"], x["dcs32"], x["dcsr32"], NC)
+        else:
+            x = prep(adt, dt, trap, angles, NC, meta, S, H)
+        if _FWD_SEG != "0":
+            seed = _fwd_seg(ext, q, k, v, z, q_bias, k_bias, mimo_v, mimo_o, mimo_z, D, x, NC, meta, cu_list, S, H,
+                            out)
+            _LAST_SEED.update(seed)
+            return out, x["thl"], x["ain"]
+        sint = entering_states(ext, k, v, k_bias, mimo_v, x, NC, meta, S, H)
     k_fin = torch.empty(NC, R, H, N, device=v.device, dtype=q.dtype)
     ext.scan(q.view(S, R, N), k.view(S, R, N), v.view(S, H, P), z.view(S, H, P), q_bias, k_bias, mimo_v, mimo_o, mimo_z,
              D, x["thl"], x["ain"], x["dcs32"], x["dcsr32"], x["ts"], x["gam"], meta["start"], meta["len"],
              meta["last"], sint, out.view(S, H, P), k_fin, NC)
+    if q16_ls:
+        return out, x["thl"], x["ain"], (codes, scales)
     return out, x["thl"], x["ain"]
 
 

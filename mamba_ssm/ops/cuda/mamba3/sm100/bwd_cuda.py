@@ -450,12 +450,14 @@ _SBC: dict = {}
 
 
 def bwd(dout, q, k, v, q_bias, k_bias, mimo_v, mimo_o, z, mimo_z, angles, adt, dt, trap, D, cu_list, cu_seqlens,
-        ain=None, ain_chunk=256, h_seed=None):
+        ain=None, ain_chunk=256, h_seed=None, q16=None):
     """The TileLang backward's 15 outputs (dq, dk, dv, dADT, ddt, dtrap, dq_bias, dk_bias, dmimo_v, dmimo_z,
     dmimo_o, dangles_cumsum, dD, dz, None) for the reduceO + Z + D configuration. ``angles``: the angle cumsum
     [.., S, H, NQ], or with ``ain`` the phases relative to the ``ain_chunk``-token forward chunks (fwd_tc.fwd's thl,
     ain). ``h_seed`` = (segments, entering states) of the Split Sequence forward (fwd_tc._LAST_SEED): the states sweep
-    can start from them."""
+    can start from them. ``q16`` = (codes, scales): the forward's Q16 chunk states (M3_STATE_Q16, q16.py); the states
+    are then recomputed from them at every forward chunk (straight-through estimator around the quantizer), on the
+    LOCAL + scans path (the Split Sequence sweeps are not used with Q16)."""
     ext = build("mamba3_bwd_tc", "bwd_tc.cu")
     S, H = v.shape[1], v.shape[2]
     dev = v.device
@@ -479,7 +481,7 @@ def bwd(dout, q, k, v, q_bias, k_bias, mimo_v, mimo_o, z, mimo_z, angles, adt, d
         ain_t, sbc = ain.contiguous(), _sb_chunk(cu_list, ain_chunk, dev)
     common = (Q, K, V, DO, Z, ang, qb, kb, mv, mo, mz, Dp, ell, ff, gam, tot, meta["start"], meta["len"], ain_t, sbc)
     first, last = _seq_flags(meta, NB, cu_list, dev)
-    plan = _ss_plan(meta, cu_list, H, dev) if _BWD_SS != "0" else None
+    plan = _ss_plan(meta, cu_list, H, dev) if (_BWD_SS != "0" and q16 is None) else None
     hp = None
     use_ss = False
     if plan is not None:
@@ -507,7 +509,11 @@ def bwd(dout, q, k, v, q_bias, k_bias, mimo_v, mimo_o, z, mimo_z, angles, adt, d
         ext.local(*common, sloc, dloc, NB)
         hs = torch.empty(NB, H, N, P, device=dev, dtype=torch.bfloat16)
         ds = torch.empty_like(hs)
-        _state_scan(sloc, tot, first, last, hs, NB, H, rev=False)
+        if q16 is not None:
+            from mamba_ssm.ops.cuda.mamba3.sm100 import q16 as _q16
+            _q16.bwd_states(q16[0], q16[1], sloc, tot, cu_list, ain_chunk, C, hs, H)
+        else:
+            _state_scan(sloc, tot, first, last, hs, NB, H, rev=False)
         _state_scan(dloc, tot, first, last, ds, NB, H, rev=True)
         del sloc, dloc
     grid = ext.grid(NB)

@@ -30,6 +30,7 @@ from mamba_ssm.ops.tilelang.mamba3.mamba3_mimo_bwd_varlen import mamba_mimo_bwd_
 # (two_level_pays: the longest segment, not the total work, bounds the stock
 # scan). M3_SCAN_BLOCK=0 forces the stock scan everywhere.
 from mamba_ssm.ops.cuda.mamba3.sm100 import common as _sm100
+from mamba_ssm.ops.cuda.mamba3.sm100 import q16 as _sm100_q16
 from mamba_ssm.ops.tilelang.mamba3.mamba3_twolevel import (
     cu_host_list,
     scan_block_from_env,
@@ -129,6 +130,8 @@ class _Mamba3Function(torch.autograd.Function):
         Angle_Base = None
         H_Seed = None
         ctx.h_seg = None
+        Q16_Codes = Q16_Scales = None
+        ctx.q16_ls = 0
         if ctx.sm100:
             # the angle cumsum is folded into the forward kernels: Angles_Cumsum holds the phases relative to each
             # 256-token chunk, Angle_Base the chunk's entering phase (both for the backward)
@@ -136,13 +139,25 @@ class _Mamba3Function(torch.autograd.Function):
             ctx.scan_block = 0
             if angles_view is not None:
                 Angles = angles_view
-            Out, Angles_Cumsum, Angle_Base = fwd_tc.fwd(Q, K, V, Q_bias, K_bias, MIMO_V, MIMO_Out, Z, D, MIMO_Z, Angles,
-                                                        ADT, DT, Trap, cu_host_list(cu_seqlens))
+            # M3_STATE_Q16=1: the carried SSM state Q16-quantized as vLLM stores it (sm100/q16.py); it takes the
+            # chunk-per-item forward and the LOCAL + scans backward (no Split Sequence segments)
+            ctx.q16_ls = _sm100_q16.chunk_tokens()
+            if ctx.q16_ls:
+                Out, Angles_Cumsum, Angle_Base, (Q16_Codes, Q16_Scales) = fwd_tc.fwd(
+                    Q, K, V, Q_bias, K_bias, MIMO_V, MIMO_Out, Z, D, MIMO_Z, Angles, ADT, DT, Trap,
+                    cu_host_list(cu_seqlens), q16_ls=ctx.q16_ls)
+            else:
+                Out, Angles_Cumsum, Angle_Base = fwd_tc.fwd(Q, K, V, Q_bias, K_bias, MIMO_V, MIMO_Out, Z, D, MIMO_Z,
+                                                            Angles, ADT, DT, Trap, cu_host_list(cu_seqlens))
             # Split Sequence: the forward's segments and the states entering them seed the backward's states sweep
             ctx.h_seg = fwd_tc._LAST_SEED.get("seg")
             H_Seed = fwd_tc._LAST_SEED.get("st")
             fwd_tc._LAST_SEED.clear()
         else:
+            if _sm100_q16.chunk_tokens() and not return_state:
+                import warnings
+                warnings.warn("M3_STATE_Q16 is only simulated by the sm100 kernels; this call takes the TileLang "
+                              "path with the fp32 state")
             if Angles.dim() == 4 and Angles.shape[0] == 1:
                 # the TileLang kernels check strides strictly: a contiguous B=1 tensor may carry a collapsed batch
                 # stride (e.g. a clone of a head-broadcast view)
@@ -210,7 +225,7 @@ class _Mamba3Function(torch.autograd.Function):
             Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, Angles_Cumsum,
             D, Z,
             MIMO_V, MIMO_Out, MIMO_Z, Out_Norm_Weight,
-            cu_seqlens, Angle_Base, H_Seed, Angles_In if ctx.angle_bcast else None,
+            cu_seqlens, Angle_Base, H_Seed, Angles_In if ctx.angle_bcast else None, Q16_Codes, Q16_Scales,
         )
 
         if not return_state:
@@ -253,7 +268,7 @@ class _Mamba3Function(torch.autograd.Function):
         (Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, Angles_Cumsum,
             D, Z,
             MIMO_V, MIMO_Out, MIMO_Z, Out_Norm_Weight,
-            cu_seqlens, Angle_Base, H_Seed, Angles_In,
+            cu_seqlens, Angle_Base, H_Seed, Angles_In, Q16_Codes, Q16_Scales,
             ) = saved
 
         if ctx.sm100:
@@ -264,7 +279,8 @@ class _Mamba3Function(torch.autograd.Function):
                 dD, dZ, dOut_Norm_Weight) = bwd_cuda.bwd(
                     dout, Q, K, V, Q_bias, K_bias, MIMO_V, MIMO_Out, Z, MIMO_Z, Angles_Cumsum, ADT, DT, Trap, D,
                     cu_host_list(cu_seqlens), cu_seqlens, ain=Angle_Base,
-                    h_seed=(ctx.h_seg, H_Seed) if ctx.h_seg is not None else None)
+                    h_seed=(ctx.h_seg, H_Seed) if ctx.h_seg is not None else None,
+                    **(dict(ain_chunk=ctx.q16_ls, q16=(Q16_Codes, Q16_Scales)) if ctx.q16_ls else {}))
         elif cu_seqlens is not None:
             DA_CS, DA_CS_REV, Segsum = compute_dacs_segsum_triton_varlen(ADT, ctx.chunk_size, cu_seqlens=cu_seqlens)
             (dQ, dK, dV,
