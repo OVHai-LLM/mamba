@@ -14,7 +14,9 @@ Same math as the TileLang kernel; the differences are fp32 roundings (states in 
 """
 
 import math
+import os
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -156,11 +158,219 @@ def entering_states(ext, k, v, k_bias, mimo_v, x, NC, meta, S, H):
     return sint
 
 
+# ---------------------------------------------------------------------------------------------------- Split Sequence
+# (Chen et al., "GPU Hierarchy Meets Structured Matrices"; port of the vLLM Olala engine's segment
+# path): an output-pass work item walks a segment of consecutive chunks of one sequence with the state kept in tensor
+# memory, so chunk-local states and the state pass only cover the chunks before each sequence's last segment.
+# M3_FWD_SEG: "auto" (cost model), "0" (one chunk per item, as before) or a segment length in chunks.
+_FWD_SEG = os.environ.get("M3_FWD_SEG", "auto")
+# M3_FWD_PREP_CUDA=1: CUDA prep (angles broadcast over the heads only) instead of the Triton _prep_kernel
+_PREP_CUDA = os.environ.get("M3_FWD_PREP_CUDA", "1") == "1"
+# cost model, GB300 at H = 48 (us): output pass per 32-token sub-block and head, chunk-local state per sub-block and
+# head, fixed cost per output-pass item (the vLLM engine's constants, same kernels)
+_SEG_SB_US, _SEG_CS_US, _SEG_ITEM_US = 4.46, 1.85, 4.3
+_SEG_CACHE: dict = {}
+# segment plan and entering states of the last forward call (read by mamba3_mimo to save them for the backward)
+_LAST_SEED: dict = {}
+
+
+def _snake(sizes, grid):
+    """Item order for the persistent CTAs (CTA b takes items b, b + grid, ...): largest first, alternating direction
+    per wave, so the per-CTA totals stay close. Returns (order, cta)."""
+    n = len(sizes)
+    order = np.argsort(-sizes, kind="stable")
+    pos = np.arange(n)
+    w, j = pos // grid, pos % grid
+    wlen = np.minimum(grid, n - w * grid)
+    cta = np.where(w % 2 == 0, j, wlen - 1 - j)
+    out = np.empty(n, dtype=np.int64)
+    out[w * grid + cta] = order
+    return out, cta
+
+
+def _split(c0, nc, csb, L):
+    """Sequences (first chunk c0, nc chunks) cut into equal segments of at most L chunks. csb: prefix sums of the
+    chunks' 32-token sub-blocks. Per sequence: segment length (chunks), first chunk of the last segment (relative);
+    per segment: first chunk, chunk count, sub-block count."""
+    J = -(-nc // L)
+    lc = -(-nc // J)
+    seq = np.repeat(np.arange(len(nc)), J)
+    k = np.arange(len(seq)) - np.repeat(np.cumsum(J) - J, J)
+    a = c0[seq] + k * lc[seq]
+    m = np.minimum(lc[seq], c0[seq] + nc[seq] - a)
+    return lc, (J - 1) * lc, a, m, csb[a + m] - csb[a]
+
+
+def seg_plan(cu_list, H, nsm, dev):
+    """(NSEG, NG, meta) for the segment path, cached per layout: meta = item order (NSEG * H values g * H + h), per
+    segment first chunk and sub-block count, per sequence the Sloc row offset, segment length and first chunk of the
+    last segment (relative), then the chunks before each sequence's last segment (they need chunk-local states)."""
+    key = (tuple(cu_list), H, nsm, str(dev), _FWD_SEG)
+    hit = _SEG_CACHE.get(key)
+    if hit is not None:
+        return hit
+    starts, lens, c0, nc = [], [], [], []
+    for a_, b_ in zip(cu_list[:-1], cu_list[1:]):
+        c0.append(len(starts))
+        for x_ in range(a_, b_, LS):
+            starts.append(x_)
+            lens.append(min(LS, b_ - x_))
+        nc.append(len(starts) - c0[-1])
+    starts, lens = np.asarray(starts, np.int64), np.asarray(lens, np.int64)
+    c0, nc = np.asarray(c0, np.int64), np.asarray(nc, np.int64)
+    csb = np.concatenate([[0], np.cumsum(-(-lens // G32))])
+
+    def cost(L):
+        lc, jt, _, _, nsb = _split(c0, nc, csb, L)
+        sizes = np.sort(np.repeat(nsb, H))[::-1]
+        grid = min(len(sizes), nsm)
+        _, cta = _snake(sizes, grid)
+        busy = np.bincount(cta, weights=sizes * _SEG_SB_US + _SEG_ITEM_US, minlength=grid)
+        return busy.max() + _SEG_CS_US * (csb[c0 + jt] - csb[c0]).sum() * H / nsm
+
+    if _FWD_SEG == "auto":
+        L = min((1 << i for i in range(int(nc.max()).bit_length() + 1)), key=cost)
+    else:
+        L = max(1, int(_FWD_SEG))
+    lc, jt, a, m, nsb = _split(c0, nc, csb, L)
+    sl0 = np.cumsum(jt) - jt
+    gseq = np.repeat(np.arange(len(nc)), jt)
+    g_idx = c0[gseq] + np.arange(len(gseq)) - np.repeat(sl0, jt)
+    NSEG, NG = len(a), len(g_idx)
+    order, _ = _snake(np.repeat(nsb, H), min(NSEG * H, nsm))
+    meta = np.concatenate([order, a, nsb, sl0, lc, jt, starts[g_idx], lens[g_idx], g_idx])
+    meta = torch.from_numpy(meta.astype(np.int32)).to(dev, non_blocking=True)
+    if len(_SEG_CACHE) > 64:
+        _SEG_CACHE.clear()
+    # host description of the segments for the backward (its states sweep starts from the same segment states):
+    # token range, first-of-sequence flag
+    first = np.zeros(NSEG, dtype=bool)
+    first[np.searchsorted(a, c0[nc > 0])] = True
+    tok_lo = starts[a]
+    tok_hi = starts[a + m - 1] + lens[a + m - 1]
+    _SEG_CACHE[key] = (NSEG, NG, meta, L, dict(a=a, tok_lo=tok_lo, tok_hi=tok_hi, first=first))
+    return _SEG_CACHE[key]
+
+
+@triton.jit
+def _seg_chunk(j, c0, sl0, h, p, nq, ls, st0, st1, st2, st3, th, SLOC, DTOT, ASUM, SINT, AIN, H,
+               N: tl.constexpr, P: tl.constexpr, NQ: tl.constexpr):
+    """One chunk of the segment state pass: the entering state into SinT on segment starts, the entering phase, then
+    both advanced through the chunk."""
+    c = c0 + j
+    sm = (j % ls == 0) & (p[None, :] >= 0)
+    ob = SINT + (c * H + h).to(tl.int64) * N * P
+    tl.store(ob + p[None, :] * N + nq[:, None], st0, mask=sm)
+    tl.store(ob + p[None, :] * N + NQ + nq[:, None], st1, mask=sm)
+    tl.store(ob + p[None, :] * N + 2 * NQ + nq[:, None], st2, mask=sm)
+    tl.store(ob + p[None, :] * N + 3 * NQ + nq[:, None], st3, mask=sm)
+    tl.store(AIN + (c * H + h) * NQ + nq, th)
+    lb = SLOC + ((sl0 + j) * H + h).to(tl.int64) * N * P
+    l0 = tl.load(lb + nq[:, None] * P + p[None, :])
+    l1 = tl.load(lb + (NQ + nq[:, None]) * P + p[None, :])
+    l2 = tl.load(lb + (2 * NQ + nq[:, None]) * P + p[None, :])
+    l3 = tl.load(lb + (3 * NQ + nq[:, None]) * P + p[None, :])
+    cr = tl.cos(th)[:, None]
+    sr = tl.sin(th)[:, None]
+    dec = tl.exp(tl.load(DTOT + c * H + h))
+    st0 = dec * st0 + (cr * l0 - sr * l2)
+    st2 = dec * st2 + (sr * l0 + cr * l2)
+    st1 = dec * st1 + l1
+    st3 = dec * st3 + l3
+    th = _wrap(th + tl.load(ASUM + (c * H + h) * NQ + nq))
+    return st0, st1, st2, st3, th
+
+
+@triton.jit
+def _state_pass_seg_kernel(SLOC, DTOT, ASUM, SEQ_C0, SEQ_NC, SEQ_SL0, SEQ_LS, SEQ_JT, SINT, AIN, H,
+                           N: tl.constexpr, P: tl.constexpr, NQ: tl.constexpr, PB: tl.constexpr):
+    """Segment state pass (no initial states): the state entering every segment into SinT, every chunk's entering
+    phase into AIN. Only the chunks before the last segment (jt) have chunk-local states (Sloc rows from sl0)."""
+    h = tl.program_id(0)
+    s = tl.program_id(1)
+    p0 = tl.program_id(2) * PB
+    c0 = tl.load(SEQ_C0 + s)
+    nc = tl.load(SEQ_NC + s)
+    sl0 = tl.load(SEQ_SL0 + s)
+    ls = tl.load(SEQ_LS + s)
+    jt = tl.load(SEQ_JT + s)
+    nq = tl.arange(0, NQ)
+    p = p0 + tl.arange(0, PB)
+    st0 = tl.zeros([NQ, PB], dtype=tl.float32)
+    st1 = tl.zeros([NQ, PB], dtype=tl.float32)
+    st2 = tl.zeros([NQ, PB], dtype=tl.float32)
+    st3 = tl.zeros([NQ, PB], dtype=tl.float32)
+    th = tl.zeros([NQ], dtype=tl.float32)
+    for j in tl.range(0, jt, num_stages=4):
+        st0, st1, st2, st3, th = _seg_chunk(j, c0, sl0, h, p, nq, ls, st0, st1, st2, st3, th, SLOC, DTOT, ASUM,
+                                            SINT, AIN, H, N=N, P=P, NQ=NQ)
+    ob = SINT + ((c0 + jt) * H + h).to(tl.int64) * N * P
+    tl.store(ob + p[None, :] * N + nq[:, None], st0)
+    tl.store(ob + p[None, :] * N + NQ + nq[:, None], st1)
+    tl.store(ob + p[None, :] * N + 2 * NQ + nq[:, None], st2)
+    tl.store(ob + p[None, :] * N + 3 * NQ + nq[:, None], st3)
+    for j in range(jt, nc):
+        c = c0 + j
+        if p0 == 0:
+            tl.store(AIN + (c * H + h) * NQ + nq, th)
+        th = _wrap(th + tl.load(ASUM + (c * H + h) * NQ + nq))
+
+
+def _fwd_seg(ext, q, k, v, z, q_bias, k_bias, mimo_v, mimo_o, mimo_z, D, x, NC, meta, cu_list, S, H, out):
+    """Segment-path output pass (after the prep): chunk-local states only for the chunks before each sequence's last
+    segment, the segment state pass, the output pass walking whole segments."""
+    dev = v.device
+    NSEG, NG, sm, _, host = seg_plan(cu_list, H, torch.cuda.get_device_properties(dev).multi_processor_count, dev)
+    o = 0
+
+    def take(n):
+        nonlocal o
+        r_ = sm[o:o + n]
+        o += n
+        return r_
+
+    NS = meta["NS"]
+    seg_gh, seg_c0, seg_nsb = take(NSEG * H), take(NSEG), take(NSEG)
+    q_sl0, q_ls, q_jt = take(NS), take(NS), take(NS)
+    g_start, g_len, g_idx = take(NG), take(NG), take(NG)
+    f32 = dict(device=dev, dtype=torch.float32)
+    sloc = torch.empty(max(NG, 1), H, N, P, **f32)
+    if NG:
+        ext.chunk_state(k.view(S, R, N), v.view(S, H, P), k_bias, mimo_v, x["thl"], x["dacs"], x["ts"],
+                        x["dtot"].index_select(0, g_idx.long()), g_start, g_len, sloc, NG)
+    sint = torch.empty(NC, H, P, N, **f32)
+    long_seq = meta["max_nc"] >= 32
+    if long_seq:
+        PB = 4
+        while PB < 32 and H * NS * (P // (2 * PB)) >= 2048:
+            PB *= 2
+        nw = {4: 1, 8: 2}.get(PB, 4)
+    else:
+        PB, nw = 16, 2
+    _state_pass_seg_kernel[(H, NS, P // PB)](sloc, x["dtot"], x["asum"], meta["seq_c0"], meta["seq_nc"], q_sl0, q_ls,
+                                             q_jt, sint, x["ain"], H, N=N, P=P, NQ=NQ, PB=PB, num_warps=nw)
+    k_fin = torch.empty(1, R, H, N, device=dev, dtype=q.dtype)  # unused (no sequence ends a "last" item here)
+    seg_seq = torch.full((NSEG,), -1, device=dev, dtype=torch.int32)
+    st_dummy = torch.empty(1, H, P, N, **f32)
+    ext.scan(q.view(S, R, N), k.view(S, R, N), v.view(S, H, P), z.view(S, H, P), q_bias, k_bias, mimo_v, mimo_o, mimo_z,
+             D, x["thl"], x["ain"], x["dcs32"], x["dcsr32"], x["ts"], x["gam"], meta["start"], meta["len"],
+             meta["last"], sint, out.view(S, H, P), k_fin, NC, seg_gh=seg_gh, seg_c0=seg_c0, seg_nsb=seg_nsb,
+             seg_seq=seg_seq, st_slots=seg_seq, st_out=st_dummy)
+    # the states entering the non-first segments (fp32 [K, H, P, N]) for the backward's states sweep
+    rows = host.get("rows_dev")
+    if rows is None:  # cached with the plan: no pageable host copy (a stream sync) per call
+        r = host["a"][~host["first"]]
+        rows = host["rows_dev"] = torch.from_numpy(r.astype("int64")).to(dev) if len(r) else False
+    seed = sint.index_select(0, rows) if rows is not False else None
+    return dict(seg=host, st=seed)
+
+
 def fwd(q, k, v, q_bias, k_bias, mimo_v, mimo_o, z, D, mimo_z, angles, adt, dt, trap, cu_list):
     """(out [1, S, H, P], thl [S, H, NQ], ain [NC, H, NQ]) of the reduceO + Z-gated forward (no states returned),
     from the raw angles [1, S, H, NQ]. thl / ain (the phases relative to each 256-token chunk and the chunk's
     entering phase) replace the sequence-long angle cumsum in the backward."""
     ext = build("mamba3_scan_tc", "scan_tc.cu")
+    _LAST_SEED.clear()
     S, H = v.shape[1], v.shape[2]
     NC, meta = chunk_layout(cu_list, LS, v.device)
     out = torch.empty_like(v)
@@ -172,7 +382,23 @@ def fwd(q, k, v, q_bias, k_bias, mimo_v, mimo_o, z, D, mimo_z, angles, adt, dt, 
     q_bias, k_bias, mimo_v, mimo_o, mimo_z, D = map(f32, (q_bias, k_bias, mimo_v, mimo_o, mimo_z, D))
     if angles.dtype != torch.float32 or angles.stride(-1) != 1:
         angles = angles.float().contiguous()
-    x = prep(adt, dt, trap, angles, NC, meta, S, H)
+    if _PREP_CUDA and H % 4 == 0 and angles.stride(-2) == 0 and trap.dtype == torch.bfloat16:
+        # CUDA prep (angles broadcast over the heads): the same tensors as the Triton prep, phases not wrapped
+        f32_ = dict(device=v.device, dtype=torch.float32)
+        x = dict(dacs=torch.empty(H, S, **f32_), ts=torch.empty(H, S, **f32_), gam=torch.empty(H, S, **f32_),
+                 dtot=torch.empty(NC, H, **f32_), dcs32=torch.empty(H, S, **f32_), dcsr32=torch.empty(H, S, **f32_),
+                 thl=torch.empty(S, H, NQ, **f32_), asum=torch.empty(NC, H, NQ, **f32_),
+                 ain=torch.empty(NC, H, NQ, **f32_))
+        ang2 = angles.reshape(-1, angles.shape[-2], NQ)[:, 0]  # [S, NQ] view of the broadcast angles
+        ext.ssd_prep(ang2.contiguous(), dt, adt, trap, meta["start"], meta["len"], meta["send"], x["dacs"], x["ts"],
+                     x["gam"], x["thl"], x["dtot"], x["asum"], x["dcs32"], x["dcsr32"], NC)
+    else:
+        x = prep(adt, dt, trap, angles, NC, meta, S, H)
+    if _FWD_SEG != "0":
+        seed = _fwd_seg(ext, q, k, v, z, q_bias, k_bias, mimo_v, mimo_o, mimo_z, D, x, NC, meta, cu_list, S, H, out)
+        _LAST_SEED.clear()
+        _LAST_SEED.update(seed)
+        return out, x["thl"], x["ain"]
     sint = entering_states(ext, k, v, k_bias, mimo_v, x, NC, meta, S, H)
     k_fin = torch.empty(NC, R, H, N, device=v.device, dtype=q.dtype)
     ext.scan(q.view(S, R, N), k.view(S, R, N), v.view(S, H, P), z.view(S, H, P), q_bias, k_bias, mimo_v, mimo_o, mimo_z,

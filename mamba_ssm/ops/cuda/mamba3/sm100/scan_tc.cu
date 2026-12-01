@@ -54,13 +54,13 @@ struct __align__(1024) Stage {
   float phi[R * PP], zeta[R * PP];  // bf16-rounded phi, zeta; rows padded (conflict-free across ranks)
   float dcs[C], dcsr[C], ts[C], gam[C];
   float dsk;
-  int nv;
+  int nv, t0, ck;              // valid tokens, first token, checkpoint after this sub-block (index, else -1)
 };
 struct Smem {
   Stage stage[2];
   __nv_bfloat16 sb[TILE];      // state, bf16 [n][p] (B of qhat @ S, MN-major)
   __nv_bfloat16 qb[R * N], kb[R * N], psi[R * P];
-  float a0[NQ];
+  float a0[NQ];                // absolute phase at the start of the current chunk
   unsigned long long tfull[2], full[2], qk_free[2], empty[2], o_done[2], o_free[2], g_full, sb_ready, gm_ready;
   uint32_t tmem_base;
 };
@@ -217,7 +217,7 @@ __device__ __forceinline__ void produce(Smem& S, Stage& sg, int pt, int c, int h
   {
     const int lane = pt & 31;  // = tj along the stride (PT is a multiple of 32); lane t also holds token t's terms
     const float lej = fmaxf(sg.dcsr[lane], -LOG_EMIN), elj = __expf(-lej), dj = sg.dcs[lane];
-    const float tsl = lane < nv ? rbf(sg.ts[lane]) : 0.f;
+    const float tsl = lane < nv ? sg.ts[lane] : 0.f;
     const float dgl = (lane < nv && tsl > 0.f) ? __fdividef(sg.gam[lane], tsl) : 0.f;
     for (int idx = pt; idx < C * C; idx += PT) {
       const int ti = idx / C;
@@ -243,7 +243,7 @@ __device__ __forceinline__ void produce(Smem& S, Stage& sg, int pt, int c, int h
   for (int u = pt; u < ROWS * 4; u += PT) {
     const int row = unit_row(u), tok = row >> 2;
     const bool ok = tok < nv;
-    const float tse = ok ? rbf(sg.ts[tok]) * __expf(fmaxf(sg.dcsr[tok], -LOG_EMIN)) : 0.f;
+    const float tse = ok ? sg.ts[tok] * __expf(fmaxf(sg.dcsr[tok], -LOG_EMIN)) : 0.f;
     const __nv_bfloat162 tse2 = __float2bfloat162_rn(tse);
     const int oA = swz(row, cA), oB = swz(row, cB);
     U8 q[4], k[4];
@@ -284,11 +284,15 @@ __device__ __forceinline__ void produce(Smem& S, Stage& sg, int pt, int c, int h
       *reinterpret_cast<uint4*>(fk + cB) = k[2].u;
       *reinterpret_cast<uint4*>(fk + cB + 64) = k[3].u;
     }
+    // khat * ts * e_j with the scale split into bf16 high and low parts (k * hi + k * lo, one final rounding): the
+    // per-token scale itself is not rounded to bf16 (and costs no registers over a single multiply)
+    const __nv_bfloat162 tlo2 = __float2bfloat162_rn(tse - __low2float(tse2));
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
       if (!ok) q[u].u = make_uint4(0, 0, 0, 0);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) k[u].h2[j] = __hmul2(k[u].h2[j], tse2);
+      for (int j = 0; j < 4; ++j)
+        k[u].h2[j] = __hfma2(k[u].h2[j], tse2, __hmul2(k[u].h2[j], tlo2));
     }
     *reinterpret_cast<uint4*>(&sg.q[oA]) = q[0].u;
     *reinterpret_cast<uint4*>(&sg.q[TILE + oA]) = q[1].u;
@@ -302,6 +306,41 @@ __device__ __forceinline__ void produce(Smem& S, Stage& sg, int pt, int c, int h
 
 }
 
+// Work item: a run of consecutive chunks of one sequence for one head. Chunk mode: one chunk per item (item =
+// chunk * H + head), entering state from sin_t. Segment mode (seg_gh != nullptr, Split Sequence): item i covers
+// segment seg_gh[i] / H, whose chunks the CTA walks with the state kept in tensor memory; sin_t holds the state
+// entering the segment's first chunk, and a sequence's last segment writes its final state to st_out.
+struct Item { int c0, h, g, nsb; };
+__device__ __forceinline__ Item item_desc(int item, int H, const int* seg_gh, const int* seg_c0, const int* seg_nsb,
+                                          const int* ch_len) {
+  Item d;
+  if (seg_gh) {
+    const int v = seg_gh[item];
+    d.g = v / H; d.h = v % H; d.c0 = seg_c0[d.g]; d.nsb = seg_nsb[d.g];
+  } else {
+    d.g = item / H; d.h = item % H; d.c0 = d.g; d.nsb = (ch_len[d.g] + C - 1) / C;
+  }
+  return d;
+}
+
+// Walk over an item's sub-blocks: chunk c (tokens cs .. cs + cl), sub-block itc of it. Chunks of a sequence are
+// contiguous, so only the next chunk's length is loaded when a chunk ends.
+struct Walk {
+  int c, cs, cl, itc;
+  __device__ __forceinline__ void start(int c0, const int* ch_start, const int* ch_len) {
+    c = c0; cs = ch_start[c0]; cl = ch_len[c0]; itc = 0;
+  }
+  // true when the sub-block opens a new chunk (after the first)
+  __device__ __forceinline__ bool step(const int* ch_len) {
+    if (itc * C < cl) return false;
+    cs += cl; ++c; cl = ch_len[c]; itc = 0;
+    return true;
+  }
+  __device__ __forceinline__ int t0() const { return cs + itc * C; }
+  __device__ __forceinline__ int nv() const { return min(C, cl - itc * C); }
+  __device__ __forceinline__ bool chunk_end() const { return (itc + 1) * C >= cl; }
+};
+
 __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
     const __grid_constant__ Maps maps,
     const float* __restrict__ qbias, const float* __restrict__ kbias,          // (H, R, N)
@@ -314,10 +353,19 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
     const float* __restrict__ sin_t,                                           // (NC, H, P, N)
     __nv_bfloat16* __restrict__ out,                                           // (T, H, P)
     __nv_bfloat16* __restrict__ fin_k,                                         // (NC, R, H, N), chunks ending a sequence
-    int T, int H, int NC) {
+    const int* __restrict__ seg_gh, const int* __restrict__ seg_c0, const int* __restrict__ seg_nsb,
+    const int* __restrict__ seg_seq,                                           // sequence of a last segment, else -1
+    const int* __restrict__ st_slots, float* __restrict__ st_out, long st_stride,  // final states (H, P, N) per slot
+    // prefix-cache checkpoints crossed inside a segment: ck_at[c] = checkpoint after chunk c (else -1); its fp32
+    // state goes to ck_out row ck_rows[k], then the state gains the boundary token's trapezoid term
+    // sum_r ck_k[k, h, r, :]^T ck_pv[k, h, r, :]
+    const int* __restrict__ ck_at, const int* __restrict__ ck_rows, float* __restrict__ ck_out, long ck_stride,
+    const float* __restrict__ ck_k, const float* __restrict__ ck_pv,
+    int T, int H, int NC, int NSEG) {
   extern __shared__ unsigned char smem_raw[];
   Smem& S = *reinterpret_cast<Smem*>(smem_raw + ((1024 - (smem_u32(smem_raw) & 1023)) & 1023));
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nitems = NC * H;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, nitems = (seg_gh ? NSEG : NC) * H;
+  auto desc = [&](int item) { return item_desc(item, H, seg_gh, seg_c0, seg_nsb, ch_len); };
   if (blockIdx.x >= nitems) return;
 
   if (warp == MMA_WARP) {
@@ -342,18 +390,23 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
     const int pt = tid - PROD0 * 32;
     int gi = 0;
     for (int item = blockIdx.x; item < nitems; item += gridDim.x) {
-      const int c = item / H, h = item % H;
-      const int cs = ch_start[c], cl = ch_len[c], last_seq = ch_last[c], nsb = (cl + C - 1) / C;
+      const Item d = desc(item);
+      const int h = d.h, nsb = d.nsb;
       bar_sync(BAR_PROD, PT);  // every producer is done with the previous head's constants
       for (int j = pt; j < R * N; j += PT) {
         S.qb[j] = __float2bfloat16(qbias[h * R * N + j]);
         S.kb[j] = __float2bfloat16(kbias[h * R * N + j]);
       }
       for (int j = pt; j < R * P; j += PT) S.psi[j] = __float2bfloat16(psi[h * R * P + j]);
-      if (pt < NQ) S.a0[pt] = ain[(c * H + h) * NQ + pt];
+      if (pt < NQ) S.a0[pt] = ain[(d.c0 * H + h) * NQ + pt];
       const float dsk_h = Dskip[h];  // once per item (a global load per sub-block stalled the barrier behind it)
-      for (int it = 0; it < nsb; ++it, ++gi) {
-        const int s = gi & 1, t0 = cs + it * C, nv = min(C, cl - it * C);
+      const int last_seq = seg_gh ? seg_seq[d.g] : ch_last[d.c0];  // the item ends sequence last_seq (else -1)
+      Walk w;
+      w.start(d.c0, ch_start, ch_len);
+      for (int it = 0; it < nsb; ++it, ++gi, ++w.itc) {
+        // a new chunk of the segment: its entering phase (every producer passed the last reader of a0)
+        if (w.step(ch_len) && pt < NQ) S.a0[pt] = ain[(w.c * H + h) * NQ + pt];
+        const int s = gi & 1, t0 = w.t0(), nv = w.nv(), c = w.c;
         Stage& sg = S.stage[s];
         if (pt == 0) {
           if (gi < 2) issue_qk(S, sg, s, maps, t0, h);  // later sub-blocks: issued by the MMA thread
@@ -363,6 +416,8 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
           tma3d(sg.z, &maps.z, 0, h, t0, &S.tfull[s]);
           sg.dsk = dsk_h;
           sg.nv = nv;
+          sg.t0 = t0;
+          sg.ck = (ck_at && it + 1 < nsb && w.chunk_end()) ? ck_at[c] : -1;
         }
         if (pt < 4 * C) {
           const int a = pt >> 5, j = pt & 31;
@@ -385,12 +440,22 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
     if (lane == 0) {
       constexpr uint32_t ID_G = idesc(128, 128, 0, 0), ID_O = idesc(128, 64, 0, 1), ID_S = idesc(128, 64, 1, 1);
       // cursor two sub-blocks ahead: its raw inputs go out as soon as the products of the stage's last user are done
-      int la_item = blockIdx.x, la_it = 0, la_nsb = (ch_len[la_item / H] + C - 1) / C;
+      int la_item = blockIdx.x, la_it = 0;
+      Item la = desc(la_item);
+      Walk lw;
+      lw.start(la.c0, ch_start, ch_len);
       auto advance = [&]() {
-        if (++la_it == la_nsb) {
+        if (la_item >= nitems) return;
+        ++lw.itc;
+        if (++la_it == la.nsb) {
           la_it = 0;
           la_item += gridDim.x;
-          if (la_item < nitems) la_nsb = (ch_len[la_item / H] + C - 1) / C;
+          if (la_item < nitems) {
+            la = desc(la_item);
+            lw.start(la.c0, ch_start, ch_len);
+          }
+        } else {
+          lw.step(ch_len);
         }
       };
       advance();
@@ -398,7 +463,7 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
       // After O2(k) / S(k): the raw loads of k + 2 (as soon as those products complete), then G(k + 1), which only
       // needs its stage and the G columns (read before gm_ready(k)); only O1(k + 1) waits for the bf16 state.
       int ntot = 0;
-      for (int item = blockIdx.x; item < nitems; item += gridDim.x) ntot += (ch_len[item / H] + C - 1) / C;
+      for (int item = blockIdx.x; item < nitems; item += gridDim.x) ntot += desc(item).nsb;
       auto issue_g = [&](int g) {
         Stage& sg = S.stage[g & 1];
         mbar_wait(&S.full[g & 1], (g >> 1) & 1);
@@ -435,7 +500,7 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
         umma_commit(&S.qk_free[s]);
         if (la_item < nitems) {
           mbar_wait(&S.qk_free[s], (gi >> 1) & 1);
-          issue_qk(S, sg, s, maps, ch_start[la_item / H] + la_it * C, la_item % H);
+          issue_qk(S, sg, s, maps, lw.t0(), la.h);
           advance();
         }
         if (gi + 1 < ntot) issue_g(gi + 1);
@@ -450,10 +515,11 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
     const uint32_t tl = tmem + ((uint32_t)(32 * warp) << 16);
     int gi = 0;
     for (int item = blockIdx.x; item < nitems; item += gridDim.x) {
-      const int c = item / H, h = item % H;
-      const int nsb = (ch_len[c] + C - 1) / C;
+      const Item d = desc(item);
+      const int h = d.h, nsb = d.nsb;
+      const int fseq = seg_gh ? seg_seq[d.g] : -1;
       {  // entering state -> TMEM (fp32) and its bf16 copy
-        const float* sb = sin_t + (long)(c * H + h) * P * N + row;
+        const float* sb = sin_t + (long)(d.c0 * H + h) * P * N + row;
 #pragma unroll
         for (int ph = 0; ph < 2; ++ph) {
           float v[32];
@@ -517,6 +583,7 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
         tc_fence_before();
         __syncwarp();
         if (lane == 0) mbar_arrive(&S.gm_ready);
+        const int ck = sg.ck;
         mbar_wait(&S.o_done[b], (gi >> 1) & 1);
         tc_fence_after();
         if (it + 1 < nsb) {  // bf16 copy of the updated state for the next sub-block
@@ -525,6 +592,20 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
             float v[32];
             tmem_ld32(tl + TM_S + 32 * ph, v);
             tmem_wait_ld();
+            if (ck >= 0) {  // a checkpoint: its state, then the boundary token's trapezoid term (row n = row)
+              float* dst = ck_out + (long)ck_rows[ck] * ck_stride + (long)h * P * N + row;
+              const float* kk = ck_k + ((long)ck * H + h) * R * N + row;
+              const float* pv = ck_pv + ((long)ck * H + h) * R * P + 32 * ph;
+#pragma unroll
+              for (int p = 0; p < 32; ++p) dst[(32 * ph + p) * N] = v[p];
+#pragma unroll
+              for (int r = 0; r < R; ++r) {
+                const float kr = kk[r * N];
+#pragma unroll
+                for (int p = 0; p < 32; ++p) v[p] = fmaf(kr, pv[r * P + p], v[p]);
+              }
+              tmem_st32(tl + TM_S + 32 * ph, v);
+            }
 #pragma unroll
             for (int ch = 0; ch < 4; ++ch) {
               uint4 u = make_uint4(pack_bf16(v[8 * ch], v[8 * ch + 1]), pack_bf16(v[8 * ch + 2], v[8 * ch + 3]),
@@ -532,10 +613,21 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
               *reinterpret_cast<uint4*>(&S.sb[swz(row, 32 * ph + 8 * ch)]) = u;
             }
           }
+          if (ck >= 0) tmem_wait_st();
           fence_async();
           tc_fence_before();
           __syncwarp();
           if (lane == 0) mbar_arrive(&S.sb_ready);
+        } else if (fseq >= 0) {  // a sequence's last segment: its final state, fp32 (H, P, N) rows
+          float* dst = st_out + (long)st_slots[fseq] * st_stride + (long)h * P * N + row;
+#pragma unroll
+          for (int ph = 0; ph < 2; ++ph) {
+            float v[32];
+            tmem_ld32(tl + TM_S + 32 * ph, v);
+            tmem_wait_ld();
+#pragma unroll
+            for (int p = 0; p < 32; ++p) dst[(32 * ph + p) * N] = v[p];
+          }
         }
       }
     }
@@ -548,13 +640,13 @@ __global__ void __launch_bounds__(THREADS, 1) mamba3_scan_prefill_tc_kernel(
     const uint32_t tl = tmem + ((uint32_t)(32 * sp) << 16);
     int gi = 0;
     for (int item = blockIdx.x; item < nitems; item += gridDim.x) {
-      const int c = item / H, h = item % H;
-      const int cs = ch_start[c], nsb = (ch_len[c] + C - 1) / C;
+      const Item d = desc(item);
+      const int h = d.h, nsb = d.nsb;
       for (int it = 0; it < nsb; ++it, ++gi) {
-        const int s = gi & 1, b = gi & 1, t0 = cs + it * C;
+        const int s = gi & 1, b = gi & 1;
         Stage& sg = S.stage[s];
         mbar_wait(&S.full[s], (gi >> 1) & 1);
-        const int nv = sg.nv;
+        const int nv = sg.nv, t0 = sg.t0;
         mbar_wait(&S.o_done[b], (gi >> 1) & 1);
         tc_fence_after();
         const uint32_t tob = tl + 128 * b;
@@ -904,8 +996,24 @@ void mamba3_scan_prefill_tc(torch::Tensor Q, torch::Tensor K, torch::Tensor V, t
                             torch::Tensor qbias, torch::Tensor kbias, torch::Tensor psi, torch::Tensor phi, torch::Tensor zeta,
                             torch::Tensor Dskip, torch::Tensor thl, torch::Tensor ain, torch::Tensor dcs32, torch::Tensor dcsr32,
                             torch::Tensor ts, torch::Tensor gam, torch::Tensor ch_start, torch::Tensor ch_len, torch::Tensor ch_last,
-                            torch::Tensor sin_t, torch::Tensor out, torch::Tensor fin_k, int64_t NC) {
+                            torch::Tensor sin_t, torch::Tensor out, torch::Tensor fin_k, int64_t NC,
+                            std::optional<torch::Tensor> seg_gh, std::optional<torch::Tensor> seg_c0,
+                            std::optional<torch::Tensor> seg_nsb, std::optional<torch::Tensor> seg_seq,
+                            std::optional<torch::Tensor> st_slots, std::optional<torch::Tensor> st_out,
+                            std::optional<torch::Tensor> ck_at, std::optional<torch::Tensor> ck_rows,
+                            std::optional<torch::Tensor> ck_out, std::optional<torch::Tensor> ck_k,
+                            std::optional<torch::Tensor> ck_pv) {
   const int T = V.size(0), H = V.size(1);
+  const bool seg = seg_gh.has_value();
+  int NSEG = 0;
+  if (seg) {
+    NSEG = (int)seg_c0->size(0);
+    TORCH_CHECK(seg_gh->numel() == (int64_t)NSEG * H && st_out->scalar_type() == at::kFloat && st_out->stride(-1) == 1 &&
+                st_out->stride(-2) == N && st_out->stride(-3) == P * N &&
+                st_out->size(-1) == N && st_out->size(-2) == P && st_out->size(-3) == H);
+    TORCH_CHECK(!ck_at || (ck_out->scalar_type() == at::kFloat && ck_out->stride(-1) == 1 && ck_out->stride(-2) == N &&
+                           ck_out->stride(-3) == P * N && ck_k->is_contiguous() && ck_pv->is_contiguous()));
+  }
   // V / Z: [T][H][P] with packed heads; the token stride may be wider (a view of the in_proj output)
   TORCH_CHECK(V.size(2) == P && Q.size(-1) == N && Q.is_contiguous() && K.is_contiguous() && V.stride(2) == 1 &&
               V.stride(1) == P && Z.stride(2) == 1 && Z.stride(1) == P && Z.size(0) == V.size(0) && Z.size(1) == V.size(1) &&
@@ -936,13 +1044,18 @@ void mamba3_scan_prefill_tc(torch::Tensor Q, torch::Tensor K, torch::Tensor V, t
   if (!attr) { cudaFuncSetAttribute(mamba3_scan_prefill_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem); attr = true; }
   static int nsm = 0;
   if (!nsm) cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, out.get_device());
-  const int grid = (int)std::min<int64_t>(NC * H, nsm);
+  const int grid = (int)std::min<int64_t>((seg ? NSEG : NC) * H, nsm);
+  if (grid == 0) return;
+  auto ip = [](const std::optional<torch::Tensor>& t) { return t ? t->data_ptr<int>() : nullptr; };
   mamba3_scan_prefill_tc_kernel<<<grid, THREADS, smem, c10::cuda::getCurrentCUDAStream()>>>(
       M, qbias.data_ptr<float>(), kbias.data_ptr<float>(), psi.data_ptr<float>(), phi.data_ptr<float>(), zeta.data_ptr<float>(),
       Dskip.data_ptr<float>(), ain.data_ptr<float>(), dcs32.data_ptr<float>(), dcsr32.data_ptr<float>(),
       ts.data_ptr<float>(), gam.data_ptr<float>(), ch_start.data_ptr<int>(), ch_len.data_ptr<int>(), ch_last.data_ptr<int>(),
       sin_t.data_ptr<float>(), reinterpret_cast<__nv_bfloat16*>(out.data_ptr()), reinterpret_cast<__nv_bfloat16*>(fin_k.data_ptr()),
-      T, H, (int)NC);
+      ip(seg_gh), ip(seg_c0), ip(seg_nsb), ip(seg_seq), ip(st_slots), seg ? st_out->data_ptr<float>() : nullptr,
+      seg ? (long)st_out->stride(0) : 0L, ip(ck_at), ip(ck_rows), ck_at ? ck_out->data_ptr<float>() : nullptr,
+      ck_at ? (long)ck_out->stride(0) : 0L, ck_at ? ck_k->data_ptr<float>() : nullptr,
+      ck_at ? ck_pv->data_ptr<float>() : nullptr, T, H, (int)NC, NSEG);
 }
 
 void mamba3_chunk_state_tc(torch::Tensor K, torch::Tensor V, torch::Tensor kbias, torch::Tensor psi, torch::Tensor thl,
@@ -1071,7 +1184,14 @@ void mamba3_ssd_prep_tc(torch::Tensor ang, torch::Tensor DT, torch::Tensor ADT, 
 int64_t mamba3_scan_prefill_tc_smem() { return sizeof(Smem) + 1024; }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("scan", &mamba3_scan_prefill_tc);
+  m.def("scan", &mamba3_scan_prefill_tc, py::arg("Q"), py::arg("K"), py::arg("V"), py::arg("Z"), py::arg("qbias"),
+        py::arg("kbias"), py::arg("psi"), py::arg("phi"), py::arg("zeta"), py::arg("Dskip"), py::arg("thl"), py::arg("ain"),
+        py::arg("dcs32"), py::arg("dcsr32"), py::arg("ts"), py::arg("gam"), py::arg("ch_start"), py::arg("ch_len"),
+        py::arg("ch_last"), py::arg("sin_t"), py::arg("out"), py::arg("fin_k"), py::arg("NC"),
+        py::arg("seg_gh") = py::none(), py::arg("seg_c0") = py::none(), py::arg("seg_nsb") = py::none(),
+        py::arg("seg_seq") = py::none(), py::arg("st_slots") = py::none(), py::arg("st_out") = py::none(),
+        py::arg("ck_at") = py::none(), py::arg("ck_rows") = py::none(), py::arg("ck_out") = py::none(),
+        py::arg("ck_k") = py::none(), py::arg("ck_pv") = py::none());
   m.def("chunk_state", &mamba3_chunk_state_tc);
   m.def("ssd_prep", &mamba3_ssd_prep_tc);
   m.def("smem", &mamba3_scan_prefill_tc_smem);
