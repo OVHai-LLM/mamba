@@ -116,3 +116,11 @@ def test_sm100_head_broadcast_angles_view_matches_materialized():
     assert rel(o2, ref_out) <= 1.1 * rel(o1, ref_out) + 1e-4
     for name in NAMES:
         assert rel(g2[name], ref[name]) <= 1.1 * rel(g1[name], ref[name]) + 1e-4, name
+    # angles [1, S, 1, NQ] shared by the heads: gradient summed over the heads (one-pass sm100 angle backward)
+    o3, g3 = _run({**x, "Angles": base}, cu, dout, sm100=True)
+    assert rel(o3, ref_out) <= 1.1 * rel(o1, ref_out) + 1e-4
+    ref_sum = ref["Angles"].sum(2, keepdim=True)
+    assert rel(g3["Angles"], ref_sum) <= 1.1 * rel(g1["Angles"].sum(2, keepdim=True), ref_sum) + 1e-4
+    for name in NAMES:
+        if name != "Angles":
+            assert rel(g3[name], ref[name]) <= 1.1 * rel(g1[name], ref[name]) + 1e-4, name

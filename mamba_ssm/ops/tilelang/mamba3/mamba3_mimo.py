@@ -14,7 +14,10 @@ from torch import Tensor
 
 # Import kernels
 from mamba_ssm.ops.triton.mamba3.mamba3_mimo_utils import compute_dacs_segsum_triton, compute_dacs_segsum_triton_varlen
-from mamba_ssm.ops.triton.mamba3.angle_dt import angle_dt_fwd, angle_dt_bwd
+from mamba_ssm.ops.triton.mamba3.angle_dt import angle_dt_fwd, angle_dt_bwd, angle_dt_bwd_headsum
+
+# mamba3_mimo accepts Angles [B, S, 1, NQ] shared by every head (gradient returned with that shape)
+ANGLES_HEAD_BROADCAST = True
 
 from mamba_ssm.ops.tilelang.mamba3.mamba3_mimo_fwd import mamba_mimo_forward
 from mamba_ssm.ops.tilelang.mamba3.mamba3_mimo_fwd_varlen import mamba_mimo_forward_varlen
@@ -93,6 +96,12 @@ class _Mamba3Function(torch.autograd.Function):
             and Input_V_State is None
         )
         assert all_states_present or all_states_absent, "Input states must be provided together or all be None."
+        # Angles [B, S, 1, NQ]: one row for every head (ANGLES_HEAD_BROADCAST). Broadcast as a stride-0 view; the
+        # sm100 backward returns their gradient summed over the heads in one pass.
+        ctx.angle_bcast = Angles.dim() == 4 and Angles.shape[2] == 1 and V.shape[2] > 1
+        Angles_In = Angles
+        if ctx.angle_bcast:
+            Angles = Angles.float().expand(-1, -1, V.shape[2], -1)
         # Angles broadcast over the heads (a stride-0 head dimension, e.g. angle.expand(..., H, ...)) stay a view on
         # the sm100 path (its kernels take the strides): no [S, H, NQ] fp32 copy, nor its saved activation.
         angles_view = Angles if (Angles.dim() == 4 and Angles.stride(2) == 0 and Angles.stride(3) == 1
@@ -201,7 +210,7 @@ class _Mamba3Function(torch.autograd.Function):
             Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, Angles_Cumsum,
             D, Z,
             MIMO_V, MIMO_Out, MIMO_Z, Out_Norm_Weight,
-            cu_seqlens, Angle_Base, H_Seed,
+            cu_seqlens, Angle_Base, H_Seed, Angles_In if ctx.angle_bcast else None,
         )
 
         if not return_state:
@@ -244,7 +253,7 @@ class _Mamba3Function(torch.autograd.Function):
         (Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, Angles_Cumsum,
             D, Z,
             MIMO_V, MIMO_Out, MIMO_Z, Out_Norm_Weight,
-            cu_seqlens, Angle_Base, H_Seed,
+            cu_seqlens, Angle_Base, H_Seed, Angles_In,
             ) = saved
 
         if ctx.sm100:
@@ -320,14 +329,21 @@ class _Mamba3Function(torch.autograd.Function):
                 )
 
         # Backprop through angle_dt cumsum (varlen-aware)
-        dAngles, dDT_angle, _ = angle_dt_bwd(
-            grad_out=dAngles_Cumsum,
-            angle=Angles,
-            dt=DT,
-            has_init_state=False,
-            chunk_size=64 if ctx.sm100 else ctx.chunk_size,  # the chunk only tiles the sequence-parallel kernels
-            cu_seqlens=cu_seqlens,
-        )
+        if ctx.angle_bcast and ctx.sm100 and cu_seqlens is not None:
+            # one pass over the heads, the angle gradient summed in registers
+            dA_sum, dDT_angle = angle_dt_bwd_headsum(dAngles_Cumsum, Angles_In[:, :, 0].float(), DT, cu_seqlens)
+            dAngles = dA_sum.view(Angles_In.shape).to(Angles_In.dtype)
+        else:
+            dAngles, dDT_angle, _ = angle_dt_bwd(
+                grad_out=dAngles_Cumsum,
+                angle=Angles,
+                dt=DT,
+                has_init_state=False,
+                chunk_size=64 if ctx.sm100 else ctx.chunk_size,  # the chunk only tiles the sequence-parallel kernels
+                cu_seqlens=cu_seqlens,
+            )
+            if ctx.angle_bcast:
+                dAngles = dAngles.sum(2, keepdim=True).to(Angles_In.dtype)
         dDT = dDT + dDT_angle
         if dOut_Norm_Weight is not None and Out_Norm_Weight is not None:
             dOut_Norm_Weight = dOut_Norm_Weight.reshape_as(Out_Norm_Weight)

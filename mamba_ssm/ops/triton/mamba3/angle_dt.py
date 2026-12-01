@@ -656,3 +656,82 @@ def _angle_dt_bwd_seq_parallel(grad_out: Tensor, angle: Tensor, dt: Tensor, has_
                                       BLK_TOKENS=chunk_size * blk_chunks)
     _bwd_block_kernel[(nheads, nblk)](grad_angle, grad_dt, tot, off, grad_out, angle, dt, cu, ns, PASS=3, **common)
     return grad_angle, grad_dt, (ginit if has_init_state else None)
+
+
+@triton.jit
+def _bwd_headsum_kernel(GRAD_ANGLE, GRAD_DT, OFFSET, GRAD_OUT, ANGLE, DT, CU, ns, H, nblk,
+                        s_go_seq, s_go_head, s_a_seq, s_dt_head, s_dt_seq, s_ga_grp, s_ga_seq, dim,
+                        CHUNK: tl.constexpr, SUB: tl.constexpr, HB: tl.constexpr, BLOCK_D: tl.constexpr):
+    """Pass 3 of the sequence-parallel angle backward for angles broadcast over the heads: one program per
+    CHUNK-token block and group of HB heads, the block's SUB-token sub-chunks in reverse with the group's heads as one
+    [SUB, HB, dim] tile (the per-head running sums carried in registers), the angle gradient summed over the group's
+    heads (one [S, dim] partial per group, summed after: deterministic) and dt's per head."""
+    b = tl.program_id(0)
+    grp = tl.program_id(1)
+    seq, local = _block_owner(CU, b, ns, CHUNK)
+    if seq < 0:
+        return
+    s0 = tl.load(CU + seq)
+    seq_len = tl.load(CU + seq + 1) - s0
+    d = tl.arange(0, BLOCK_D)
+    dm = d < dim
+    hv = grp * HB + tl.arange(0, HB)
+    hm = hv < H
+    r = tl.arange(0, SUB)
+    carry = tl.load(OFFSET + (hv[:, None] * nblk + b) * BLOCK_D + d[None, :], mask=hm[:, None], other=0.0)  # [HB, D]
+    for ci in range(CHUNK // SUB):
+        t0 = local * CHUNK + (CHUNK - SUB) - ci * SUB
+        sm = (t0 + r) < seq_len
+        tok = s0 + t0 + r
+        m2 = sm[:, None] & dm[None, :]
+        m3 = sm[:, None, None] & hm[None, :, None] & dm[None, None, :]
+        g = tl.load(GRAD_OUT + tok[:, None, None] * s_go_seq + hv[None, :, None] * s_go_head + d[None, None, :],
+                    mask=m3, other=0.0).to(tl.float32)
+        csum = tl.sum(g, axis=0)
+        gv = csum[None, :, :] - tl.cumsum(g, axis=0) + g + carry[None, :, :]
+        carry = carry + csum
+        pre = tl.load(ANGLE + tok[:, None] * s_a_seq + d[None, :], mask=m2, other=0.0).to(tl.float32)
+        a = _tanh(pre) * PI_C
+        mdt = sm[:, None] & hm[None, :]
+        dtv = tl.load(DT + hv[None, :] * s_dt_head + tok[:, None] * s_dt_seq, mask=mdt, other=0.0).to(tl.float32)
+        acc = tl.sum(gv * dtv[:, :, None], axis=1)
+        tl.store(GRAD_ANGLE + grp * s_ga_grp + tok[:, None] * s_ga_seq + d[None, :], acc * PI_C * _sech2(pre), mask=m2)
+        tl.store(GRAD_DT + hv[None, :] * s_dt_head + tok[:, None] * s_dt_seq, tl.sum(gv * a[:, None, :], axis=2), mask=mdt)
+
+
+def angle_dt_bwd_headsum(grad_out: Tensor, angle: Tensor, dt: Tensor, cu_seqlens: Tensor, chunk: int = 256,
+                         sub: int = 16, hb: int = 16, num_warps: int = 4):
+    """angle_dt_bwd for angles broadcast over the heads: angle [1, S, NQ] (one row for every head), grad_out
+    [1, S, H, NQ] (the per-head phase gradient). Returns (grad_angle [1, S, NQ] summed over the heads, grad_dt
+    [1, H, S])."""
+    angle = angle.reshape(1, -1, angle.shape[-1])
+    if angle.stride(-1) != 1:
+        angle = angle.contiguous()
+    grad_out = grad_out.contiguous()
+    dt = dt.contiguous()
+    _, seqlen, nheads, dim = grad_out.shape
+    cu = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.to(torch.int32)
+    ns = cu.numel() - 1
+    nblk = seqlen // chunk + ns
+    BD = triton.next_power_of_2(dim)
+    groups = triton.cdiv(nheads, hb)
+    part = torch.empty(groups, seqlen, dim, device=angle.device, dtype=torch.float32)
+    grad_dt = torch.empty_like(dt)
+    tot = torch.empty(nheads, nblk, BD, device=angle.device, dtype=torch.float32)
+    off = torch.empty_like(tot)
+    ginit = torch.empty(ns, nheads, dim, device=angle.device, dtype=torch.float32)
+    # pass 1 (block totals of the phase gradient, one block per CHUNK tokens) and the reverse block scan as the
+    # per-head path
+    _bwd_block_kernel[(nheads, nblk)](grad_out, grad_dt, tot, off, grad_out, angle, dt, cu, ns,
+                                      s_ang_seq=grad_out.stride(1), s_ang_head=grad_out.stride(2),
+                                      s_dt_head=dt.stride(1), s_dt_seq=dt.stride(2), nblk=nblk,
+                                      s_a_seq=angle.stride(1), s_a_head=0, dim=dim, PASS=1, CHUNK=chunk,
+                                      BLK_CHUNKS=1, BLOCK_D=BD)
+    _scan_blocks_kernel[(nheads, ns)](off, ginit, tot, ginit, cu, nblk, nheads, dim, HAS_INIT=False, REVERSE=True,
+                                      MOD=False, BLOCK_D=BD, BLK_TOKENS=chunk)
+    _bwd_headsum_kernel[(nblk, groups)](part, grad_dt, off, grad_out, angle, dt, cu, ns, nheads, nblk,
+                                        grad_out.stride(1), grad_out.stride(2), angle.stride(1), dt.stride(1),
+                                        dt.stride(2), part.stride(0), part.stride(1), dim, CHUNK=chunk, SUB=sub, HB=hb,
+                                        BLOCK_D=BD, num_warps=num_warps)
+    grad_angle = part.sum(0, keepdim=True) if groups > 1 else part.view(1, seqlen, dim)
+    return grad_angle, grad_dt
