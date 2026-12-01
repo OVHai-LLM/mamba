@@ -118,6 +118,8 @@ class _Mamba3Function(torch.autograd.Function):
             and Out_Norm_Weight is None
         )
         Angle_Base = None
+        H_Seed = None
+        ctx.h_seg = None
         if ctx.sm100:
             # the angle cumsum is folded into the forward kernels: Angles_Cumsum holds the phases relative to each
             # 256-token chunk, Angle_Base the chunk's entering phase (both for the backward)
@@ -127,6 +129,10 @@ class _Mamba3Function(torch.autograd.Function):
                 Angles = angles_view
             Out, Angles_Cumsum, Angle_Base = fwd_tc.fwd(Q, K, V, Q_bias, K_bias, MIMO_V, MIMO_Out, Z, D, MIMO_Z, Angles,
                                                         ADT, DT, Trap, cu_host_list(cu_seqlens))
+            # Split Sequence: the forward's segments and the states entering them seed the backward's states sweep
+            ctx.h_seg = fwd_tc._LAST_SEED.get("seg")
+            H_Seed = fwd_tc._LAST_SEED.get("st")
+            fwd_tc._LAST_SEED.clear()
         else:
             if Angles.dim() == 4 and Angles.shape[0] == 1:
                 # the TileLang kernels check strides strictly: a contiguous B=1 tensor may carry a collapsed batch
@@ -195,7 +201,7 @@ class _Mamba3Function(torch.autograd.Function):
             Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, Angles_Cumsum,
             D, Z,
             MIMO_V, MIMO_Out, MIMO_Z, Out_Norm_Weight,
-            cu_seqlens, Angle_Base,
+            cu_seqlens, Angle_Base, H_Seed,
         )
 
         if not return_state:
@@ -238,7 +244,7 @@ class _Mamba3Function(torch.autograd.Function):
         (Q, K, V, ADT, DT, Trap, Q_bias, K_bias, Angles, Angles_Cumsum,
             D, Z,
             MIMO_V, MIMO_Out, MIMO_Z, Out_Norm_Weight,
-            cu_seqlens, Angle_Base,
+            cu_seqlens, Angle_Base, H_Seed,
             ) = saved
 
         if ctx.sm100:
@@ -248,7 +254,8 @@ class _Mamba3Function(torch.autograd.Function):
                 dMIMO_V, dMIMO_Z, dMIMO_Out, dAngles_Cumsum,
                 dD, dZ, dOut_Norm_Weight) = bwd_cuda.bwd(
                     dout, Q, K, V, Q_bias, K_bias, MIMO_V, MIMO_Out, Z, MIMO_Z, Angles_Cumsum, ADT, DT, Trap, D,
-                    cu_host_list(cu_seqlens), cu_seqlens, ain=Angle_Base)
+                    cu_host_list(cu_seqlens), cu_seqlens, ain=Angle_Base,
+                    h_seed=(ctx.h_seg, H_Seed) if ctx.h_seg is not None else None)
         elif cu_seqlens is not None:
             DA_CS, DA_CS_REV, Segsum = compute_dacs_segsum_triton_varlen(ADT, ctx.chunk_size, cu_seqlens=cu_seqlens)
             (dQ, dK, dV,

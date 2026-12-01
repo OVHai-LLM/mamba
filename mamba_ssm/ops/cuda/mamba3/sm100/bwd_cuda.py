@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from mamba_ssm.ops.cuda.mamba3.sm100.common import N, NQ, P, R, build, chunk_layout
+from mamba_ssm.ops.cuda.mamba3.sm100.fwd_tc import _snake
 
 C = 32  # tokens per sub-block
 
@@ -167,6 +168,180 @@ def _scan_fused(LOC, TOT, FIRST, LAST, OUT, INC, FLAG, H, NB, NG, NBLK, N: tl.co
 _FUSED_SCAN = os.environ.get("M3_FUSED_SCAN", "1") != "0"
 # M3_BWD_V2=1: the FUSED kernel of bwd_tc2.cu (masked tiles in shared memory, no kv-side GT / dPT products)
 _BWD_V2 = os.environ.get("M3_BWD_V2", "0") == "1"
+# M3_BWD_SS: the LOCAL kernel and the two HBM state scans replaced by the Split Sequence state sweeps (bwd_ss.cu):
+# "1" always, "0" never, "auto" when the cost model says the sweeps are faster for the packing (few long sequences make
+# them latency bound: every segment is walked sub-block by sub-block)
+_BWD_SS = os.environ.get("M3_BWD_SS", "auto")
+# M3_BWD_SS_SEG: segment length of the sweeps in sub-blocks ("auto": cost model; "0": whole sequences)
+_SS_SEG = os.environ.get("M3_BWD_SS_SEG", "auto")
+# M3_BWD_SS_SEED=1: the states sweep starts from the Split Sequence forward's segment-entering states (no summaries
+# and no segment pass for that direction), when the forward's segments balance the sweep at least as well
+_SS_SEED = os.environ.get("M3_BWD_SS_SEED", "1") == "1"
+# cost model, GB300 (us / ms): sweep step of the busiest CTA (one sub-block of one item, two CTAs per SM), the fixed
+# cost of a direction's summaries + segment pass, LOCAL + scans per 1000 sub-block-heads, prologue steps per item
+_SS_STEP_US, _SS_PASS_MS, _OLD_MS_PER_KSBH, _SS_ITEM_STEPS = 2.9, 0.15, 4.21 / 98.928, 3
+_SS_PLAN: dict = {}
+_SEED_ITEMS: dict = {}
+
+
+def _ss_grid(dev):
+    return build("mamba3_bwd_ss", "bwd_ss.cu").ctas() * torch.cuda.get_device_properties(dev).multi_processor_count
+
+
+@triton.jit
+def _ss_pass_kernel(SUMM, DEC, STIN, SEQ_K0, SEQ_J, H, N: tl.constexpr, P: tl.constexpr, PB: tl.constexpr,
+                    REV: tl.constexpr):
+    """Segment state pass of the sweeps (one program per split sequence, head and P slice, serial over the
+    sequence's segments k0 .. k0 + J - 1): H: in[k + 1] = exp(dec[k]) in[k] + summ[k]; D (REV): in[k - 1] =
+    exp(dec[k]) in[k] + summ[k]; the first (H) / last (D) segment starts from zero."""
+    h = tl.program_id(0)
+    sq = tl.program_id(1)
+    p0 = tl.program_id(2) * PB
+    k0 = tl.load(SEQ_K0 + sq)
+    J = tl.load(SEQ_J + sq)
+    o = tl.arange(0, N)[:, None] * P + p0 + tl.arange(0, PB)[None, :]
+    x = tl.zeros([N, PB], dtype=tl.float32)
+    for i in range(0, J - 1):
+        k = (k0 + J - 1 - i) if REV else (k0 + i)
+        kn = (k - 1) if REV else (k + 1)
+        x = tl.exp(tl.load(DEC + k * H + h)) * x + tl.load(SUMM + (k * H + h).to(tl.int64) * N * P + o)
+        tl.store(STIN + (kn * H + h).to(tl.int64) * N * P + o, x)
+
+
+def _ss_plan(meta, cu_list, H, dev):
+    """Split Sequence plan of the state sweeps (cached per layout): every sequence cut into J equal segments of
+    sub-blocks, the segment length from a cost model (stage-3 CTA load + stage-1 summary work, in sub-block units).
+    Returns dict with the int32 item tables (stage 1 / 3, directions H / D), the segment tables of the pass, the
+    busiest CTA's steps per direction (c_dir) and the modelled times of the sweeps (t_ss) and of LOCAL + scans."""
+    import numpy as np
+    key = (tuple(cu_list), H, str(dev), _SS_SEG)
+    hit = _SS_PLAN.get(key)
+    if hit is not None:
+        return hit
+    lens = np.diff(np.asarray(cu_list, dtype=np.int64))  # host layout (as chunk_layout's): no device sync
+    nc = -(-lens // C)
+    c0 = np.cumsum(nc) - nc
+    G = _ss_grid(dev)
+
+    def split(L):
+        J = np.maximum(-(-nc // L), 1)
+        lc = -(-nc // J)
+        seq = np.repeat(np.arange(len(nc)), J)
+        j = np.arange(len(seq)) - np.repeat(np.cumsum(J) - J, J)
+        lo = c0[seq] + j * lc[seq]
+        ln = np.minimum(lc[seq], c0[seq] + nc[seq] - lo)
+        return seq, j, J[seq], lo, ln
+
+    def maxload(sizes):
+        if len(sizes) == 0:
+            return 0.0
+        grid = min(len(sizes), G)
+        order, cta = _snake(sizes, grid)
+        return np.bincount(cta, weights=sizes[order], minlength=grid).max()
+
+    def cost(L):  # sub-block steps of the busiest CTA, stage 3 + stage 1 (summaries), plus a prologue per item
+        seq, j, J, lo, ln = split(L)
+        return maxload(np.repeat(ln + _SS_ITEM_STEPS, H)) + maxload(np.repeat(ln[j < J - 1] + _SS_ITEM_STEPS, H))
+
+    if _SS_SEG == "auto":
+        cands = [1 << i for i in range(4, int(nc.max()).bit_length() + 1)] + [int(nc.max())]
+        L = min(cands, key=cost)
+    elif _SS_SEG == "0":
+        L = int(nc.max())
+    else:
+        L = max(1, int(_SS_SEG))
+    seq, j, J, lo, ln = split(L)
+    K = len(seq)
+    hh = np.tile(np.arange(H), K)
+    kk = np.repeat(np.arange(K), H)
+
+    def table(sel, in_rows, out_rows, wr):
+        k_, h_ = kk[sel], hh[sel]
+        sizes = ln[k_]
+        if len(sizes) == 0:
+            return torch.zeros(0, 6, dtype=torch.int32, device=dev)
+        order, _ = _snake(sizes, min(len(sizes), G))
+        t = np.stack([lo[k_], ln[k_], h_, in_rows[k_], out_rows[k_], np.full(len(k_), wr)], axis=1)[order]
+        return torch.from_numpy(t.astype(np.int32)).contiguous().to(dev)
+
+    allk = np.ones(K * H, dtype=bool)
+    nolast = (j < J - 1)[kk]
+    nofirst = (j > 0)[kk]
+    rows = np.arange(K)
+    neg = np.full(K, -1)
+    c_dir = cost(L)  # one direction (both have the same segment sizes)
+    plan = dict(
+        K=K, split=bool((J > 1).any()), c_dir=c_dir,
+        t_ss=2 * (c_dir * _SS_STEP_US / 1000.0 + _SS_PASS_MS), t_old=int(nc.sum()) * H / 1000.0 * _OLD_MS_PER_KSBH,
+        h1=table(nolast, neg, rows, 0), h3=table(allk, np.where(j > 0, rows, -1), neg, 1),
+        d1=table(nofirst, neg, rows, 0), d3=table(allk, np.where(j < J - 1, rows, -1), neg, 1),
+        # split sequences for the pass kernel: first segment row and segment count
+        pk0=torch.from_numpy(rows[(j == 0) & (J > 1)].astype(np.int32)).to(dev),
+        pJ=torch.from_numpy(J[(j == 0) & (J > 1)].astype(np.int32)).to(dev),
+    )
+    if len(_SS_PLAN) > 64:
+        _SS_PLAN.clear()
+    _SS_PLAN[key] = plan
+    return plan
+
+
+def _h_seed_plan(h_seed, cu_list, H, dev, c_dir=float("inf")):
+    """States-sweep items from the forward's segments: (first sub-block, sub-block count, head, entering-state row or
+    -1, -1, 1) snake-ordered, the entering states transposed to [K, H, N, P] and the busiest CTA's steps; None if
+    that load exceeds c_dir (the sweeps' own plan, summaries included)."""
+    import numpy as np
+    host, st = h_seed
+    key = (tuple(cu_list), H, str(dev), id(host))
+    hit = _SEED_ITEMS.get(key)
+    if hit is None:
+        cu = np.asarray(cu_list, dtype=np.int64)
+        nsb_seq = -(-np.diff(cu) // C)
+        sb0 = np.cumsum(nsb_seq) - nsb_seq
+        lo, hi = host["tok_lo"].astype(np.int64), host["tok_hi"].astype(np.int64)
+        seq = np.searchsorted(cu, lo, side="right") - 1
+        b_lo = sb0[seq] + (lo - cu[seq]) // C
+        nsb = -(-(hi - cu[seq]) // C) - (lo - cu[seq]) // C
+        in_row = np.where(host["first"], -1, np.cumsum(~host["first"]) - 1)
+        K = len(lo)
+        hh = np.tile(np.arange(H), K)
+        kk = np.repeat(np.arange(K), H)
+        sizes = nsb[kk]
+        G = _ss_grid(dev)
+        order, cta = _snake(sizes, min(len(sizes), G))
+        t = np.stack([b_lo[kk], nsb[kk], hh, in_row[kk], np.full(K * H, -1), np.ones(K * H, np.int64)], 1)[order]
+        cost = np.bincount(cta, weights=(sizes[order] + _SS_ITEM_STEPS), minlength=min(len(sizes), G)).max()
+        hit = (torch.from_numpy(t.astype(np.int32)).contiguous().to(dev), cost)
+        if len(_SEED_ITEMS) > 64:
+            _SEED_ITEMS.clear()
+        _SEED_ITEMS[key] = hit
+    if hit[1] > c_dir:
+        return None
+    if st is None:
+        st_t = torch.zeros(1, H, N, P, device=dev, dtype=torch.float32)
+    else:
+        st_t = st.transpose(-1, -2).contiguous()
+    return hit[0], st_t, hit[1]
+
+
+def _ss_states(ext_ss, plan, sw, xb, c1, c2, tail, tot, NB, H, out, rev):
+    """One direction of the Split Sequence sweeps: stage 1 (segment summaries from zero, all segments but the last
+    (H) / first (D) of a sequence), stage 2 (the segment pass, fp32), stage 3 (the sweep writing every sub-block's
+    state, entering states loaded)."""
+    dev = out.device
+    run = ext_ss.sweep_d if rev else ext_ss.sweep_h
+    K = plan["K"]
+    st_in = torch.zeros(K if plan["split"] else 1, H, N, P, device=dev, dtype=torch.float32)
+    if plan["split"]:
+        summ = torch.empty(K, H, N, P, device=dev, dtype=torch.float32)
+        dec = torch.empty(K, H, device=dev, dtype=torch.float32)  # segment log-decays, summed in the kernel
+        run(*sw, xb, c1, c2, *tail, plan["d1" if rev else "h1"], st_in, summ, dec, out)
+        ns = int(plan["pk0"].numel())
+        PB = 16
+        _ss_pass_kernel[(H, ns, P // PB)](summ, dec, st_in, plan["pk0"], plan["pJ"], H, N=N, P=P, PB=PB, REV=rev,
+                                          num_warps=4)
+    run(*sw, xb, c1, c2, *tail, plan["d3" if rev else "h3"], st_in, st_in, st_in, out)
+
+
 _SCAN_NBR = int(os.environ.get("M3_SCAN_NBR", "32"))
 _SCAN_NW = int(os.environ.get("M3_SCAN_NW", "4"))
 _SCAN_GS = int(os.environ.get("M3_SCAN_GS", str(GS)))
@@ -275,11 +450,12 @@ _SBC: dict = {}
 
 
 def bwd(dout, q, k, v, q_bias, k_bias, mimo_v, mimo_o, z, mimo_z, angles, adt, dt, trap, D, cu_list, cu_seqlens,
-        ain=None, ain_chunk=256):
+        ain=None, ain_chunk=256, h_seed=None):
     """The TileLang backward's 15 outputs (dq, dk, dv, dADT, ddt, dtrap, dq_bias, dk_bias, dmimo_v, dmimo_z,
     dmimo_o, dangles_cumsum, dD, dz, None) for the reduceO + Z + D configuration. ``angles``: the angle cumsum
     [.., S, H, NQ], or with ``ain`` the phases relative to the ``ain_chunk``-token forward chunks (fwd_tc.fwd's thl,
-    ain)."""
+    ain). ``h_seed`` = (segments, entering states) of the Split Sequence forward (fwd_tc._LAST_SEED): the states sweep
+    can start from them."""
     ext = build("mamba3_bwd_tc", "bwd_tc.cu")
     S, H = v.shape[1], v.shape[2]
     dev = v.device
@@ -302,15 +478,38 @@ def bwd(dout, q, k, v, q_bias, k_bias, mimo_v, mimo_o, z, mimo_z, angles, adt, d
     else:
         ain_t, sbc = ain.contiguous(), _sb_chunk(cu_list, ain_chunk, dev)
     common = (Q, K, V, DO, Z, ang, qb, kb, mv, mo, mz, Dp, ell, ff, gam, tot, meta["start"], meta["len"], ain_t, sbc)
-    sloc = torch.empty(NB, H, N, P, device=dev, dtype=torch.bfloat16)
-    dloc = torch.empty_like(sloc)
-    ext.local(*common, sloc, dloc, NB)
-    hs = torch.empty(NB, H, N, P, device=dev, dtype=torch.bfloat16)
-    ds = torch.empty_like(hs)
     first, last = _seq_flags(meta, NB, cu_list, dev)
-    _state_scan(sloc, tot, first, last, hs, NB, H, rev=False)
-    _state_scan(dloc, tot, first, last, ds, NB, H, rev=True)
-    del sloc, dloc
+    plan = _ss_plan(meta, cu_list, H, dev) if _BWD_SS != "0" else None
+    hp = None
+    use_ss = False
+    if plan is not None:
+        if h_seed is not None and _SS_SEED:
+            hp = _h_seed_plan(h_seed, cu_list, H, dev, plan["c_dir"])
+        # seeded: the states direction needs no summaries / segment pass
+        t_ss = plan["t_ss"] if hp is None else (plan["c_dir"] + hp[2]) * _SS_STEP_US / 1000.0 + _SS_PASS_MS
+        use_ss = _BWD_SS == "1" or t_ss < 0.95 * plan["t_old"]
+    if use_ss:
+        # Split Sequence state sweeps (bwd_ss.cu): per (segment, head), the running state in tensor memory
+        ext_ss = build("mamba3_bwd_ss", "bwd_ss.cu")
+        hs = torch.empty(NB, H, N, P, device=dev, dtype=torch.bfloat16)
+        ds = torch.empty_like(hs)
+        sw = (Q, K, V, DO, Z, ang)
+        tail = (ell, ff, tot, meta["start"], meta["len"], ain_t, sbc)
+        if hp is not None:  # the forward's segments and entering states: no summaries, no pass for the states
+            items, st, _ = hp
+            ext_ss.sweep_h(*sw, kb, mv, mv, *tail, items, st, st, st[:1, 0, 0], hs)
+        else:
+            _ss_states(ext_ss, plan, sw, kb, mv, mv, tail, tot, NB, H, hs, rev=False)
+        _ss_states(ext_ss, plan, sw, qb, mo, mz, tail, tot, NB, H, ds, rev=True)
+    else:
+        sloc = torch.empty(NB, H, N, P, device=dev, dtype=torch.bfloat16)
+        dloc = torch.empty_like(sloc)
+        ext.local(*common, sloc, dloc, NB)
+        hs = torch.empty(NB, H, N, P, device=dev, dtype=torch.bfloat16)
+        ds = torch.empty_like(hs)
+        _state_scan(sloc, tot, first, last, hs, NB, H, rev=False)
+        _state_scan(dloc, tot, first, last, ds, NB, H, rev=True)
+        del sloc, dloc
     grid = ext.grid(NB)
     nacc = ext.nacc()
     acc_q = torch.zeros(grid, H, nacc, **f32)
